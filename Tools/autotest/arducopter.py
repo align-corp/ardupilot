@@ -4187,6 +4187,65 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         if ex is not None:
             raise ex
 
+    def RangeFinderStuckLandDetect(self):
+        '''Check land detector ignores a downward rangefinder stuck high so the vehicle can disarm'''
+        self.set_parameters({
+            "RNGFND1_TYPE": 10,     # MAVLink
+            "RNGFND1_ORIENT": 25,   # down
+            "RNGFND1_MIN_CM": 20,
+            "RNGFND1_MAX_CM": 4000,
+            "SURFTRAK_MODE": 0,     # stuck reading must not fight the descent
+            "DISARM_DELAY": 2,
+        })
+        self.reboot_sitl()
+
+        stuck_cm = 600
+        state = {"last_sent": 0}
+
+        # the MAVLink backend reports NoData after 500ms without a
+        # DISTANCE_SENSOR, so keep sending the stuck reading at 10Hz
+        def send_stuck_distance(mav, m):
+            now = self.get_sim_time_cached()
+            if 0 <= now - state["last_sent"] < 0.1:
+                return
+            state["last_sent"] = now
+            self.mav.mav.distance_sensor_send(
+                0,  # time_boot_ms
+                20,  # min_distance (cm)
+                4000,  # max_distance (cm)
+                stuck_cm,  # current_distance (cm)
+                mavutil.mavlink.MAV_DISTANCE_SENSOR_LASER,  # type
+                21,  # id
+                mavutil.mavlink.MAV_SENSOR_ROTATION_PITCH_270,  # orientation
+                255  # covariance
+            )
+        self.install_message_hook_context(send_stuck_distance)
+        self.context_collect('STATUSTEXT')
+
+        self.takeoff(10, mode='LOITER')
+
+        self.progress("Checking rangefinder reports the stuck value")
+        self.assert_received_message_field_values('RANGEFINDER', {
+            "distance": stuck_cm * 0.01,
+        }, epsilon=0.1)
+
+        self.progress("Descending in LOITER with throttle stick down")
+        self.set_rc(3, 1000)
+        self.wait_altitude(-5, 0.3, relative=True, timeout=60)
+        self.progress("On the ground; rangefinder still reads %.1fm" % (stuck_cm * 0.01))
+
+        # without the bypass the land detector never triggers; normally it
+        # takes ~1s, so still being armed here shows the rangefinder blocked it
+        self.delay_sim_time(7)
+        if not self.armed():
+            raise NotAchievedException("Disarmed before rangefinder bypass should have triggered")
+        if self.statustext_in_collections("Land detector: ignoring rangefinder"):
+            raise NotAchievedException("Rangefinder bypass triggered too early")
+
+        self.wait_statustext("Land detector: ignoring rangefinder", check_context=True, timeout=15)
+        self.wait_disarmed(timeout=10)
+        self.set_rc(3, 1500)
+
     def SplineTerrain(self):
         '''Test Splines and Terrain'''
         self.set_parameter("TERRAIN_ENABLE", 0)
@@ -10929,6 +10988,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
              self.Button,
              self.ShipTakeoff,
              self.RangeFinder,
+             self.RangeFinderStuckLandDetect,
              self.BaroDrivers,
              self.SurfaceTracking,
              self.Parachute,

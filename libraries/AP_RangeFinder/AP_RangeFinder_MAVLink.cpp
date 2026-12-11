@@ -33,7 +33,7 @@ void AP_RangeFinder_MAVLink::handle_msg(const mavlink_message_t &msg)
         _max_distance_cm = packet.max_distance;
         _min_distance_cm = packet.min_distance;
         // cheap chinese lidar send 0 to signal out of range
-        if (packet.current_distance == 0) {
+        if (packet.current_distance == 0 || packet.current_distance > max_distance_cm()) {
             _distance.out_of_range = true;
         } else if (packet.current_distance > 0) {
             _distance.sum_cm += packet.current_distance;

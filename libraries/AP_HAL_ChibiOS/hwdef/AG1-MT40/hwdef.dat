@@ -14,6 +14,7 @@ define DEFAULT_SERIAL1_BAUD 115
 define DEFAULT_SERIAL2_BAUD 921
 
 # list of files to put in ROMFS (Lua scripts)
+ROMFS scripts/rtl_pct.lua lua_scr/rtl_pct.lua
 ROMFS scripts/rng_auto.lua lua_scr/rng_auto.lua
 ROMFS scripts/arm_check.lua lua_scr/arm_check.lua
 ROMFS scripts/agri-load.lua lua_scr/agri-load.lua

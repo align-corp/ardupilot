@@ -42,6 +42,10 @@ define HAL_DISABLE_LOOP_DELAY
 
 define HAL_NO_MONITOR_THREAD
 
+# no analog inputs on this board, and halconf.h defaults HAL_USE_ADC to
+# TRUE, which fails to build with no ADC peripheral assigned
+define HAL_USE_ADC FALSE
+
 # we setup a small defaults.parm
 define AP_PARAM_MAX_EMBEDDED_PARAM 512
 
@@ -62,9 +66,9 @@ define HAL_CAN_POOL_SIZE 6000
 # UART
 SERIAL_ORDER USART1 USART2
 
-# USART1 for debug. NODMA on both: L431 has 7 DMA1 channels and the ADC, both
-# timers and both uarts want 6 of them, which left USART2_RX - the only receive
-# path that actually carries data on this board - unresolved. A console does not
+# USART1 for debug. NODMA on both: L431 has 7 DMA1 channels and both timers and
+# both uarts want 6 of them, which can leave USART2_RX - the only receive path
+# that actually carries data on this board - unresolved. A console does not
 # need DMA, and the lidar never transmits, so hand the channels to the lidar rx.
 PB6  USART1_TX USART1 SPEED_HIGH NODMA
 PB7  USART1_RX USART1 SPEED_HIGH NODMA
@@ -93,17 +97,6 @@ define HAL_PERIPH_ENABLE_RC_OUT
 define HAL_PERIPH_ENABLE_NOTIFY
 # AP_Periph builds default this to 0; needed for the WS2812 on PA5
 define AP_SERIALLED_ENABLED 1
-
-# Battery Monitor (Liquid level)
-define HAL_PERIPH_ENABLE_BATTERY
-define HAL_USE_ADC TRUE
-define STM32_ADC_USE_ADC1 TRUE
-PA1 BATT_VOLTAGE_SENS  ADC1 SCALE(1)
-define HAL_BATT_MONITOR_DEFAULT 24
-# same story as the rangefinder: AP_BattMonitor_config.h gates FuelLevel_Analog
-# on BOARD_FLASH_SIZE > 1024, so num_instances() stays 0 and can_battery_update()
-# has nothing to send
-define AP_BATTERY_FUELLEVEL_ANALOG_ENABLED 1
 
 # allow for reboot command for faster development
 define HAL_PERIPH_LISTEN_FOR_SERIAL_UART_REBOOT_CMD_PORT 0

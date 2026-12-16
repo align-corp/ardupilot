@@ -242,9 +242,13 @@ void AC_WPNav::set_speed_down(float speed_down_cms)
 }
 
 void AC_WPNav::set_alt_stick_mix(float speed_cms, float dt) {
-    // calculate current speed and limit target
-    float vel_target = _mission_target_vel.z;
-    float speed_limited_cms = constrain_float(speed_cms, -get_default_speed_down()-vel_target, get_default_speed_up()-vel_target);
+    // limit the stick so mission and stick together stay within the default speeds, but
+    // never command a climb or descent with the stick centred: the mission can be faster
+    // than the defaults (DO_CHANGE_SPEED) and the offset would drift
+    const float vel_target = _mission_target_vel.z;
+    const float speed_min_cms = MIN(-get_default_speed_down() - vel_target, 0.0f);
+    const float speed_max_cms = MAX(get_default_speed_up() - vel_target, 0.0f);
+    const float speed_limited_cms = constrain_float(speed_cms, speed_min_cms, speed_max_cms);
 
     // calculate position error
     shape_vel_accel(speed_limited_cms, 0.0f, _altitude_stick_mix_vel_cms, _altitude_stick_mix_accel_cmss,
@@ -263,49 +267,80 @@ void AC_WPNav::reset_alt_stick_mix() {
     _altitude_stick_mix_accel_cmss = 0.0f;
 }
 
-/// set roll stick mixing from a norm roll input (-1.0, 1.0)
+/// set roll stick mixing from a norm roll input (-1.0, 1.0), deadzone already removed
 bool AC_WPNav::set_roll_stick_mix(float roll_norm, float dt) {
+    // lateral speed at full stick
     const float max_speed_cms = MAX(get_default_speed_xy(), 500.0f);
-    // pilot input is zero, reset offset limiting speed, acceleration and jerk
+    const float accel_cmss = get_wp_acceleration();
+    const float jerk_cmsss = _pos_control.get_shaping_jerk_xy_cmsss();
+
     if (is_zero(roll_norm)) {
-        if (_roll_stick_mix_cm.is_zero() && _roll_stick_mix_vel_cms.is_zero() && _roll_stick_mix_accel_cmss.is_zero()) {
+        if (!roll_stick_mix_active()) {
             // return false to indicate we are not overriding
             return false;
         }
-        // calculate position error
+        // stick released: brake, then go back to the original path at a limited speed
+        const float return_speed_cms = 0.5 * get_default_speed_xy();
         shape_pos_vel_accel_xy({0.0, 0.0}, {0.0f, 0.0f}, {0.0f, 0.0f},
                          _roll_stick_mix_cm, _roll_stick_mix_vel_cms, _roll_stick_mix_accel_cmss,
-                         max_speed_cms, get_wp_acceleration(), _pos_control.get_shaping_jerk_xy_cmsss(),
-                         dt, true);
-    
-        // when position error is near zero, reset velocity and acceleration offset to zero
-        if (_roll_stick_mix_cm.length_squared() < 100.0f) {
-            _roll_stick_mix_cm.zero();
-            _roll_stick_mix_vel_cms.zero();
-            _roll_stick_mix_accel_cmss.zero();
-        }
+                         return_speed_cms, accel_cmss, jerk_cmsss, dt, true);
     } else {
-        // pilot is overriding roll, change position offset accordingly
-        
-        // calculate desired unlimited speed vector in earth frame
-        const Vector2f desired_unlimited_speed_xy = {-roll_norm * max_speed_cms * _ahrs.sin_yaw(), 
-            roll_norm * max_speed_cms * _ahrs.cos_yaw()};
-
-        // shape velocity and acceleration 
-        shape_vel_accel_xy(desired_unlimited_speed_xy, {0.0f, 0.0f},
-                _roll_stick_mix_vel_cms, _roll_stick_mix_accel_cmss,
-                get_wp_acceleration(),
-                _pos_control.get_shaping_jerk_xy_cmsss(), dt, true);
+        // pilot is overriding roll: lateral speed proportional to the stick, reached with a
+        // first order response (time constant max speed / max accel) like Loiter's drag, so
+        // small inputs give small accelerations
+        const Vector2f desired_vel_cms = Vector2f{-_ahrs.sin_yaw(), _ahrs.cos_yaw()} * (roll_norm * max_speed_cms);
+        Vector2f accel_target_cmss = (desired_vel_cms - _roll_stick_mix_vel_cms) * (accel_cmss / max_speed_cms);
+        accel_target_cmss.limit_length(accel_cmss);
+        shape_accel_xy(accel_target_cmss, _roll_stick_mix_accel_cmss, jerk_cmsss, dt);
     }
 
     // update velocity and position offset from limited acceleration
-    _roll_stick_mix_vel_cms.x += _roll_stick_mix_accel_cmss.x * dt;
-    _roll_stick_mix_cm.x += (postype_t)_roll_stick_mix_vel_cms.x * dt;
-    _roll_stick_mix_vel_cms.y += _roll_stick_mix_accel_cmss.y * dt;
-    _roll_stick_mix_cm.y += (postype_t)_roll_stick_mix_vel_cms.y * dt;
+    _roll_stick_mix_vel_cms += _roll_stick_mix_accel_cmss * dt;
+    _roll_stick_mix_cm += (_roll_stick_mix_vel_cms * dt).topostype();
+
+    // back on the path and nearly stopped: clear the small residual
+    if (is_zero(roll_norm) &&
+        _roll_stick_mix_cm.length_squared() < sq(5.0) &&
+        _roll_stick_mix_vel_cms.length_squared() < sq(5.0f)) {
+        reset_roll_stick_mix();
+        return false;
+    }
 
     // is overriding, return true
     return true;
+}
+
+/// true while a roll stick mixing offset is applied
+bool AC_WPNav::roll_stick_mix_active() const
+{
+    return !(_roll_stick_mix_cm.is_zero() && _roll_stick_mix_vel_cms.is_zero() && _roll_stick_mix_accel_cmss.is_zero());
+}
+
+/// update the heading along the mission path, without the roll stick mixing offset
+void AC_WPNav::update_mission_yaw(const Vector3f& vel_cms, const Vector3f& accel_cmss)
+{
+    // update the heading if velocity is greater than 5% of the maximum speed
+    const float speed_xy_cms = vel_cms.xy().length();
+    if (speed_xy_cms > _pos_control.get_max_speed_xy_cms() * 0.05f) {
+        _mission_yaw_cd = degrees(vel_cms.xy().angle()) * 100.0f;
+        // turn rate from the acceleration perpendicular to the velocity
+        _mission_yaw_rate_cds = degrees((vel_cms.xy() % accel_cmss.xy()) / sq(speed_xy_cms)) * 100.0f;
+        return;
+    }
+
+    // use the current attitude controller heading
+    _mission_yaw_cd = _attitude_control.get_att_target_euler_cd().z;
+    _mission_yaw_rate_cds = 0.0f;
+}
+
+/// move the stick mixing offsets into the origin and destination, then clear them
+void AC_WPNav::clear_stick_mix()
+{
+    const Vector3f offset_cm{float(_roll_stick_mix_cm.x), float(_roll_stick_mix_cm.y), _altitude_stick_mix_cm};
+    _origin += offset_cm;
+    _destination += offset_cm;
+    reset_roll_stick_mix();
+    reset_alt_stick_mix();
 }
 
 /// reset roll stick mixing
@@ -516,20 +551,43 @@ void AC_WPNav::shift_wp_origin_and_destination_to_stopping_point_xy()
 /// get_wp_stopping_point_xy - returns vector to stopping point based on a horizontal position and velocity
 void AC_WPNav::get_wp_stopping_point_xy(Vector2f& stopping_point) const
 {
+    // return stopping point without stick mixing: the offset is added back to the target
     Vector2p stop;
-    _pos_control.get_stopping_point_xy_cm(stop);
+    get_stopping_point_xy_without_stick_mix(stop);
     stopping_point = stop.tofloat();
+}
+
+/// stopping point on the original path, without the roll stick mixing offset
+void AC_WPNav::get_stopping_point_xy_without_stick_mix(Vector2p& stopping_point) const
+{
+    if (!roll_stick_mix_active()) {
+        _pos_control.get_stopping_point_xy_cm(stopping_point);
+        return;
+    }
+
+    // same calculation as the position controller, with the offset's position and velocity removed
+    stopping_point = _inav.get_position_xy_cm().topostype() - _roll_stick_mix_cm;
+    const Vector2f vel_cms = _inav.get_velocity_xy_cms() - _roll_stick_mix_vel_cms;
+    const float speed_cms = vel_cms.length();
+    if (!is_positive(speed_cms)) {
+        return;
+    }
+    const float stopping_dist_cm = stopping_distance(constrain_float(speed_cms, 0.0, _pos_control.get_max_speed_xy_cms()),
+                                                     _pos_control.get_pos_xy_p().kP(), _pos_control.get_max_accel_xy_cmss());
+    if (!is_positive(stopping_dist_cm)) {
+        return;
+    }
+    stopping_point += (vel_cms * (stopping_dist_cm / speed_cms)).topostype();
 }
 
 /// get_wp_stopping_point - returns vector to stopping point based on 3D position and velocity
 void AC_WPNav::get_wp_stopping_point(Vector3f& stopping_point) const
 {
+    // return stopping point without stick mixing: the offsets are added back to the target
     Vector3p stop;
-    _pos_control.get_stopping_point_xy_cm(stop.xy());
+    get_stopping_point_xy_without_stick_mix(stop.xy());
     _pos_control.get_stopping_point_z_cm(stop.z);
     stopping_point = stop.tofloat();
-
-    // return stopping point without stick mixing to avoid discontinuities
     stopping_point.z -= _altitude_stick_mix_cm;
 }
 
@@ -608,6 +666,7 @@ bool AC_WPNav::advance_wp_target_along_track(float dt)
     
     // update mission target vel global
     _mission_target_vel = target_vel;
+    update_mission_yaw(target_vel, target_accel);
 
     // add stick mixing value
     target_pos.x += _roll_stick_mix_cm.x;

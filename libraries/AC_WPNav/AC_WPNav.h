@@ -75,10 +75,24 @@ public:
     /// altitude stick mixing. Warning: altitude speed set point must be constrained.
     void set_alt_stick_mix(float speed_cms, float dt);
     void reset_alt_stick_mix();
+    /// altitude offset from the mission commanded with the stick, positive up
+    float get_alt_stick_mix_cm() const { return _altitude_stick_mix_cm; }
 
-    /// roll stick mixing
+    /// roll stick mixing: moves the vehicle sideways off the path to avoid obstacles.
+    /// roll_norm is the pilot's roll input (-1 to 1) with the deadzone removed, zero brings
+    /// the vehicle back to the original path. Returns true while an offset is applied.
     bool set_roll_stick_mix(float roll_norm, float dt);
     void reset_roll_stick_mix();
+    bool roll_stick_mix_active() const;
+
+    /// move the stick mixing offsets into the origin and destination, so the target
+    /// does not change, then clear them. Used when leaving a mode that applies them.
+    void clear_stick_mix();
+
+    /// heading and turn rate along the mission path, without the lateral velocity of the
+    /// roll stick mixing offset, in centi-degrees and centi-degrees/s
+    float get_mission_yaw_cd() const { return _mission_yaw_cd; }
+    float get_mission_yaw_rate_cds() const { return _mission_yaw_rate_cds; }
 
     /// get default target horizontal velocity during wp navigation
     float get_default_speed_xy() const { return _wp_speed_cms; }
@@ -239,6 +253,14 @@ protected:
         uint8_t wp_yaw_set              : 1;    // true if yaw target has been set
     } _flags;
 
+    // stopping point on the original path: current position and velocity
+    // without the roll stick mixing offset, which is removed by its own shaping
+    void get_stopping_point_xy_without_stick_mix(Vector2p& stopping_point) const;
+
+    // update the heading along the mission path from its velocity and acceleration,
+    // same calculation as the position controller's
+    void update_mission_yaw(const Vector3f& vel_cms, const Vector3f& accel_cmss);
+
     // helper function to calculate scurve jerk and jerk_time values
     // updates _scurve_jerk and _scurve_snap
     void calc_scurve_jerk_and_snap();
@@ -309,4 +331,6 @@ protected:
     Vector2p       _roll_stick_mix_cm;
     Vector2f       _roll_stick_mix_vel_cms;
     Vector2f       _roll_stick_mix_accel_cmss;
+    float          _mission_yaw_cd;         // heading along the mission path
+    float          _mission_yaw_rate_cds;   // turn rate along the mission path
 };

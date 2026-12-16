@@ -203,7 +203,15 @@ protected:
 
     // stick mixing
     float altitude_stick_mix_cms();
+    int32_t alt_stick_mix_height_cm();
+    float alt_stick_mix_speed_down_to_mission_cms();
     bool roll_stick_mix_run(bool stop = false);
+    bool roll_stick_mix_heading_aligned();
+    // true once the throttle has been centred since the mode started, enables altitude stick mixing
+    bool alt_stick_mix_throttle_centred = false;
+    // set at a new waypoint: the roll stick is ignored until the vehicle faces the new leg
+    bool roll_stick_mix_locked = false;
+    uint32_t roll_stick_mix_lock_ms;
 
 #if AC_PAYLOAD_PLACE_ENABLED
     // payload place flight behaviour:
@@ -1368,6 +1376,7 @@ public:
     Number mode_number() const override { return Number::RTL; }
 
     bool init(bool ignore_checks) override;
+    void exit() override;
     void run() override {
         return run(true);
     }

@@ -1019,8 +1019,8 @@ const AP_Param::GroupInfo ParametersG2::var_info[] = {
 #if MODE_AUTO_ENABLED == ENABLED
     // @Param: AUTO_OPTIONS
     // @DisplayName: Auto mode options
-    // @Description: A range of options that can be applied to change auto mode behaviour. Allow Arming allows the copter to be armed in Auto. Allow Takeoff Without Raising Throttle allows takeoff without the pilot having to raise the throttle. Ignore pilot yaw overrides the pilot's yaw stick being used while in auto.
-    // @Bitmask: 0:Allow Arming,1:Allow Takeoff Without Raising Throttle,2:Ignore pilot yaw,3:Pilot roll and pitch override,4:Altitude stick mixing,7:Allow weathervaning
+    // @Description: A range of options that can be applied to change auto mode behaviour. Allow Arming allows the copter to be armed in Auto. Allow Takeoff Without Raising Throttle allows takeoff without the pilot having to raise the throttle. Ignore pilot yaw overrides the pilot's yaw stick being used while in auto. Roll stick mixing moves the vehicle sideways off the path with the roll stick to avoid obstacles, it goes back to the path when the stick is released. Altitude stick mixing changes the altitude with the throttle stick once it has been centred, descent is limited close to the ground.
+    // @Bitmask: 0:Allow Arming,1:Allow Takeoff Without Raising Throttle,2:Ignore pilot yaw,3:Roll stick mixing,4:Altitude stick mixing,7:Allow weathervaning
     // @User: Advanced
     AP_GROUPINFO("AUTO_OPTIONS", 40, ParametersG2, auto_options, 0),
 #endif
@@ -1046,8 +1046,8 @@ const AP_Param::GroupInfo ParametersG2::var_info[] = {
 #if MODE_RTL_ENABLED == ENABLED
     // @Param: RTL_OPTIONS
     // @DisplayName: RTL mode options
-    // @Description: Options that can be applied to change RTL mode behaviour
-    // @Bitmask: 2:Ignore pilot yaw
+    // @Description: Options that can be applied to change RTL mode behaviour. Roll and altitude stick mixing work as in AUTO_OPTIONS during the return.
+    // @Bitmask: 2:Ignore pilot yaw,3:Roll stick mixing,4:Altitude stick mixing
     // @User: Advanced
     AP_GROUPINFO("RTL_OPTIONS", 43, ParametersG2, rtl_options, 0),
 #endif

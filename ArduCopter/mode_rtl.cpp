@@ -21,6 +21,7 @@ bool ModeRTL::init(bool ignore_checks)
     // reset stick mixing
     wp_nav->reset_alt_stick_mix();
     wp_nav->reset_roll_stick_mix();
+    alt_stick_mix_throttle_centred = false;
 
     // initialise waypoint and spline controller
     wp_nav->wp_and_spline_init(g.rtl_speed_cms);
@@ -39,6 +40,13 @@ bool ModeRTL::init(bool ignore_checks)
 #endif
 
     return true;
+}
+
+// clear stick mixing keeping the target: the new mode has already
+// been initialised and may use the waypoint controller
+void ModeRTL::exit()
+{
+    wp_nav->clear_stick_mix();
 }
 
 // re-start RTL with terrain following disabled

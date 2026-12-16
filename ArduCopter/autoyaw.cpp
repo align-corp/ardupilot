@@ -267,7 +267,12 @@ float Mode::AutoYaw::yaw_cd()
     default:
         // point towards next waypoint.
         // we don't use wp_bearing because we don't want the copter to turn too much during flight
-        _yaw_angle_cd = copter.pos_control->get_yaw_cd();
+        if (copter.wp_nav->roll_stick_mix_active()) {
+            // follow the mission path, not the lateral velocity of the roll stick mixing offset
+            _yaw_angle_cd = copter.wp_nav->get_mission_yaw_cd();
+        } else {
+            _yaw_angle_cd = copter.pos_control->get_yaw_cd();
+        }
     break;
     }
     
@@ -290,7 +295,11 @@ float Mode::AutoYaw::rate_cds()
         break;
 
     case Mode::LOOK_AT_NEXT_WP:
-        _yaw_rate_cds = copter.pos_control->get_yaw_rate_cds();
+        if (copter.wp_nav->roll_stick_mix_active()) {
+            _yaw_rate_cds = copter.wp_nav->get_mission_yaw_rate_cds();
+        } else {
+            _yaw_rate_cds = copter.pos_control->get_yaw_rate_cds();
+        }
         break;
 
     case Mode::PILOT_RATE:

@@ -25,6 +25,8 @@ bool ModeAuto::init(bool ignore_checks)
     // reset stick mixing
     wp_nav->reset_alt_stick_mix();
     wp_nav->reset_roll_stick_mix();
+    alt_stick_mix_throttle_centred = false;
+    roll_stick_mix_locked = false;
 
     // reset circle climb speed
     circle_climb_rate_dms = 0;
@@ -86,9 +88,9 @@ void ModeAuto::exit()
 
     auto_RTL = false;
 
-    // reset stick mixing
-    wp_nav->reset_alt_stick_mix();
-    wp_nav->reset_roll_stick_mix();
+    // clear stick mixing keeping the target: the new mode has already
+    // been initialised and may use the waypoint controller
+    wp_nav->clear_stick_mix();
 }
 
 // auto_run - runs the auto controller
@@ -409,6 +411,11 @@ bool ModeAuto::wp_start(const Location& dest_loc)
     if (auto_yaw.mode() != AutoYaw::Mode::ROI) {
         auto_yaw.set_mode_to_default(false);
     }
+
+    // new leg: stop any roll stick mixing and let the vehicle turn to face the
+    // leg before the pilot can override again (straight on, it continues at once)
+    roll_stick_mix_locked = true;
+    roll_stick_mix_lock_ms = millis();
 
     // set submode
     set_submode(SubMode::WP);
@@ -1111,10 +1118,8 @@ void ModeAuto::loiter_run()
         return;
     }
 
-    // avoid discontinuities caused by stick mixing
-    if ((copter.g2.auto_options & (uint32_t)Options::RollStickMix) != 0) {
-        IGNORE_RETURN(roll_stick_mix_run(true));
-    }
+    // bring any roll stick mix offset back to zero, keeping the yaw held by loiter_start()
+    IGNORE_RETURN(wp_nav->set_roll_stick_mix(0.0f, G_Dt));
     wp_nav->set_alt_stick_mix(0, G_Dt);
 
     // set motors to full range
@@ -1693,6 +1698,8 @@ void ModeAuto::do_circle(const AP_Mission::Mission_Command& cmd)
     // climb rate to spiral up
     // we use 6 MSB of location.alt to specify climb rate
     // horrible, but storage is limited
+    // cleared here too, a spiral cut short must not make the next circle climb
+    circle_climb_rate_dms = 0;
     if (cmd.content.location.loiter_xtrack) {
         circle_climb_rate_dms = (cmd.content.location.alt >> 18) & 0x3F;
         circle_center.alt &= 0x1FFFF;

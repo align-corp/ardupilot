@@ -824,35 +824,108 @@ float Mode::altitude_stick_mix_cms() {
         return 0.0f;
     }
 
+    const float pilot_climb_rate = get_pilot_desired_climb_rate(channel_throttle->get_control_in());
+
+    // ignore the throttle until it has been centred since the mode started,
+    // so entering the mode with the stick off-centre does not climb or descend
+    if (!alt_stick_mix_throttle_centred) {
+        if (!is_zero(pilot_climb_rate)) {
+            return 0.0f;
+        }
+        alt_stick_mix_throttle_centred = true;
+    }
+
     float max_speed_down = get_pilot_speed_dn();
-    int32_t rng_alt = get_alt_above_ground_cm();
+    const int32_t height_cm = alt_stick_mix_height_cm();
     // limit speed down: use hardcoded values for safety
-    if (rng_alt < 400) {
-        max_speed_down = 0.0f;  
-    } else if (rng_alt < 800) {
+    if (height_cm < 400) {
+        // only allow going back down to the mission altitude after a climb with the stick
+        max_speed_down = MIN(70.0f, alt_stick_mix_speed_down_to_mission_cms());
+    } else if (height_cm < 800) {
         max_speed_down = 70.0f;
     }
-    float pilot_climb_rate = get_pilot_desired_climb_rate(channel_throttle->get_control_in());
-    pilot_climb_rate = constrain_float(pilot_climb_rate, -max_speed_down, g.pilot_speed_up);
-    return pilot_climb_rate;
+    return constrain_float(pilot_climb_rate, -max_speed_down, g.pilot_speed_up);
+}
+
+// speed down that removes a climb commanded with the altitude stick mix,
+// slowing down to stop at the mission altitude
+float Mode::alt_stick_mix_speed_down_to_mission_cms()
+{
+    const float offset_cm = wp_nav->get_alt_stick_mix_cm();
+    if (!is_positive(offset_cm)) {
+        return 0.0f;
+    }
+    return sqrt_controller(offset_cm, pos_control->get_pos_z_p().kP(), pos_control->get_max_accel_z_cmss(), G_Dt);
+}
+
+// height above ground used to limit the altitude stick mix descent.
+// With a downward rangefinder only its reading is trusted: zero (no descent) when it is unhealthy
+int32_t Mode::alt_stick_mix_height_cm()
+{
+#if RANGEFINDER_ENABLED == ENABLED
+    if (copter.rangefinder_state.enabled) {
+        int32_t height_cm;
+        if (copter.get_rangefinder_height_interpolated_cm(height_cm)) {
+            return height_cm;
+        }
+        if (copter.rangefinder.status_orient(ROTATION_PITCH_270) == RangeFinder::Status::OutOfRangeHigh) {
+            // above the rangefinder's maximum range
+            return copter.rangefinder.max_distance_cm_orient(ROTATION_PITCH_270);
+        }
+        return 0;
+    }
+#endif
+    return get_alt_above_ground_cm();
 }
 
 // run roll stick mix
+// stop: ignore the stick and bring the vehicle back to the original path
 bool Mode::roll_stick_mix_run(bool stop) {
-    float pilot_roll_norm = 0.0f;
-    if (rc().has_valid_input() and !stop) {
-        pilot_roll_norm = channel_roll->norm_input();
-        pilot_roll_norm = fabsf(pilot_roll_norm) > 0.1f ? pilot_roll_norm : 0.0f;
+    // after a new waypoint the stick is ignored until the vehicle faces the new leg,
+    // with a timeout so the pilot can always avoid obstacles
+    const uint32_t lock_timeout_ms = 10000;
+    if (roll_stick_mix_locked &&
+        (roll_stick_mix_heading_aligned() || millis() - roll_stick_mix_lock_ms > lock_timeout_ms)) {
+        roll_stick_mix_locked = false;
     }
-    bool overriding_roll = wp_nav->set_roll_stick_mix(pilot_roll_norm, G_Dt);
+
+    float pilot_roll_norm = 0.0f;
+    if (rc().has_valid_input() && !stop && !roll_stick_mix_locked) {
+        // 10% deadzone, rescaled so the input starts from zero at its edge
+        const float deadzone = 0.1f;
+        const float roll_norm = channel_roll->norm_input();
+        if (fabsf(roll_norm) > deadzone) {
+            pilot_roll_norm = (roll_norm - copysignf(deadzone, roll_norm)) / (1.0f - deadzone);
+        }
+    }
+    const bool was_overriding = wp_nav->roll_stick_mix_active();
+    const bool overriding_roll = wp_nav->set_roll_stick_mix(pilot_roll_norm, G_Dt);
     if (overriding_roll) {
-        // pilot is overriding roll, lock yaw heading
-        auto_yaw.set_mode(AutoYaw::Mode::HOLD);
-    } else {
-        // restore default yaw mode
-        auto_yaw.set_mode_to_default(false);
+        // the waypoint heading follows the mission path without the offset, but look
+        // ahead follows the ground velocity: hold the heading while off the path
+        if (auto_yaw.mode() == AutoYaw::Mode::LOOK_AHEAD) {
+            auto_yaw.set_mode(AutoYaw::Mode::HOLD);
+        }
+    } else if (was_overriding && auto_yaw.mode() == AutoYaw::Mode::HOLD) {
+        // back on the path, restore the default yaw mode replaced by HOLD. Only on this
+        // transition, so the yaw set by mission commands or the pilot is not overwritten
+        auto_yaw.set_mode_to_default(mode_number() == Mode::Number::RTL);
     }
     return overriding_roll;
+}
+
+// true when the vehicle faces the current leg, or the default heading does not follow the path
+bool Mode::roll_stick_mix_heading_aligned()
+{
+    if (auto_yaw.mode() != AutoYaw::Mode::LOOK_AT_NEXT_WP) {
+        return true;
+    }
+    const Vector2f leg_cm = (wp_nav->get_wp_destination() - wp_nav->get_wp_origin()).xy();
+    if (leg_cm.length() < 100.0f) {
+        return true;
+    }
+    const float leg_bearing_cd = degrees(leg_cm.angle()) * 100.0f;
+    return fabsf(wrap_180_cd(leg_bearing_cd - ahrs.yaw_sensor)) < 1000.0f;
 }
 
 // run normal or precision landing (if enabled)

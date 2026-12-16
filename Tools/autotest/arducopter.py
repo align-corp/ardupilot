@@ -3364,6 +3364,549 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.wait_disarmed()
             self.delay_sim_time(20)
 
+    # roll and altitude stick mixing (AUTO_OPTIONS and RTL_OPTIONS bits 3 and 4)
+    def stick_mix_setup(self):
+        '''MT40-like parameters for the stick mixing tests'''
+        self.set_parameters({
+            "AUTO_OPTIONS": 27,  # arm and take off in AUTO, roll and altitude stick mixing
+            "RTL_OPTIONS": 28,   # ignore pilot yaw, roll and altitude stick mixing
+            "WP_YAW_BEHAVIOR": 1,
+            "WPNAV_SPEED": 300,
+            "RTL_SPEED": 500,
+            "ANGLE_MAX": 2000,
+            "ATC_SLEW_YAW": 4500,
+            "ATC_INPUT_TC": 0.2,
+            "LOIT_SPEED": 600,
+            "LOIT_ACC_MAX": 150,
+            "LOIT_BRK_ACCEL": 100,
+            "LOIT_BRK_JERK": 200,
+            "LOIT_BRK_DELAY": 0,
+            "PILOT_SPEED_UP": 300,
+            "PILOT_SPEED_DN": 250,
+        })
+        self.context_set_message_rate_hz(mavutil.mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED, 20)
+        self.context_set_message_rate_hz(mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE, 20)
+
+    def stick_mix_record(self):
+        '''record LOCAL_POSITION_NED and ATTITUDE messages until the test ends'''
+        pos = []
+        att = []
+
+        def hook(mav, m):
+            if m.get_type() == 'LOCAL_POSITION_NED':
+                pos.append(m)
+            elif m.get_type() == 'ATTITUDE':
+                att.append(m)
+        self.install_message_hook_context(hook)
+        return pos, att
+
+    @staticmethod
+    def stick_mix_window(samples, t0, t1):
+        '''samples timestamped between t0 and t1 (seconds)'''
+        return [m for m in samples if t0 <= m.time_boot_ms * 0.001 <= t1]
+
+    @staticmethod
+    def stick_mix_sample_at(samples, t):
+        '''sample closest to time t (seconds)'''
+        return min(samples, key=lambda m: abs(m.time_boot_ms * 0.001 - t))
+
+    def stick_mix_start_mission(self, items, centre_throttle=True):
+        '''upload a mission and fly it from the ground in AUTO, starting where the vehicle is'''
+        # tests in a run share one SITL, so the vehicle starts where the previous test
+        # landed while home stays where it last armed: move home here before laying out
+        # the mission relative to it
+        self.wait_ready_to_arm()
+        self.run_cmd(mavutil.mavlink.MAV_CMD_DO_SET_HOME, p1=1)
+        # LOCAL_POSITION_NED is relative to the EKF origin, which stays where the run
+        # started, so positions in the mission are offset by home's local position
+        self.stick_mix_home = self.poll_home_position()
+        self.upload_simple_relhome_mission(items)
+        self.change_mode('AUTO')
+        self.wait_ready_to_arm()
+        self.zero_throttle()
+        self.arm_vehicle()
+        if centre_throttle:
+            self.set_rc(3, 1500)
+
+    def stick_mix_wait_north(self, north, timeout=120):
+        '''wait for the vehicle to pass a north position relative to home'''
+        tstart = self.get_sim_time()
+        while self.assert_receive_message('LOCAL_POSITION_NED').x - self.stick_mix_home.x < north:
+            if self.get_sim_time_cached() - tstart > timeout:
+                raise NotAchievedException("Did not reach %.0fm north" % north)
+
+    def stick_mix_path_east(self, pos, duration=1.0):
+        '''east position of the north-south path being flown'''
+        self.delay_sim_time(duration)
+        now = self.get_sim_time_cached()
+        window = self.stick_mix_window(pos, now - duration, now)
+        return sum(m.y for m in window) / len(window)
+
+    def stick_mix_wait_on_path(self, path_east, tolerance=0.3, timeout=40, axis='y'):
+        '''wait for the vehicle to be back on the path: a north-south path at
+        path_east (axis y), or an east-west path at path_east north (axis x)'''
+        tstart = self.get_sim_time()
+        while True:
+            m = self.assert_receive_message('LOCAL_POSITION_NED')
+            if abs(getattr(m, axis) - path_east) < tolerance:
+                return
+            if self.get_sim_time_cached() - tstart > timeout:
+                raise NotAchievedException("Not back on the path, still %.1fm away" % (getattr(m, axis) - path_east))
+
+    def stick_mix_return_stats(self, samples, path_east, axis='y'):
+        '''largest offset, fastest speed back towards the path and overshoot past it after a dodge'''
+        offsets = [getattr(m, axis) - path_east for m in samples]
+        side = 1 if max(offsets, key=abs) > 0 else -1
+        max_offset = max(side * o for o in offsets)
+        return_speed = max(-side * getattr(m, 'v' + axis) for m in samples)
+        overshoot = max(-side * o for o in offsets)
+        self.progress("dodge: max offset %.1fm, return speed %.2fm/s, overshoot %.2fm" %
+                      (max_offset, return_speed, overshoot))
+        return max_offset, return_speed, overshoot
+
+    def stick_mix_check_descent(self, expect_descent):
+        '''pull the throttle down for 2 seconds and check whether the vehicle descends'''
+        alt = self.get_altitude(relative=True)
+        self.set_rc(3, 1200)
+        self.delay_sim_time(2)
+        self.set_rc(3, 1500)
+        self.delay_sim_time(1)
+        drop = alt - self.get_altitude(relative=True)
+        self.progress("throttle down: dropped %.2fm" % drop)
+        if expect_descent and drop < 1:
+            raise NotAchievedException("Did not descend on throttle (%.2fm)" % drop)
+        if not expect_descent and drop > 0.3:
+            raise NotAchievedException("Descended %.2fm on throttle" % drop)
+
+    def RollStickMixResponse(self):
+        '''roll stick mixing in AUTO: deadzone, response compared to Loiter, gentle return to the path'''
+        self.stick_mix_setup()
+        pos, att = self.stick_mix_record()
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 400, 0, 10),
+        ])
+        self.wait_current_waypoint(3, timeout=60)
+        self.stick_mix_wait_north(30)
+        path_east = self.stick_mix_path_east(pos)
+        # measure everything first, then report all the failures
+        failures = []
+
+        self.start_subtest("Just past the deadzone the lateral speed starts from zero")
+        self.set_rc(1, 1560)
+        t_stick = self.get_sim_time_cached()
+        self.delay_sim_time(3)
+        self.set_rc(1, 1500)
+        max_vy = max(m.vy for m in self.stick_mix_window(pos, t_stick, t_stick + 3))
+        self.progress("12%% stick: max lateral speed %.2fm/s" % max_vy)
+        if max_vy > 0.25:
+            failures.append("Lateral speed %.2fm/s just past the deadzone" % max_vy)
+        self.stick_mix_wait_on_path(path_east, timeout=60)
+
+        self.start_subtest("Half stick for 4 seconds, then release")
+        self.set_rc(1, 1750)
+        t_stick = self.get_sim_time_cached()
+        self.delay_sim_time(4)
+        self.set_rc(1, 1500)
+        t_release = self.get_sim_time_cached()
+        self.stick_mix_wait_on_path(path_east, timeout=60)
+        self.delay_sim_time(5)
+        auto_vy_1s = self.stick_mix_sample_at(pos, t_stick + 1).vy
+        after = self.stick_mix_window(pos, t_release, self.get_sim_time_cached())
+        max_offset, return_speed, overshoot = self.stick_mix_return_stats(after, path_east)
+        if return_speed > 1.9:
+            failures.append("Returned to the path at %.2fm/s" % return_speed)
+        if overshoot > 0.5:
+            failures.append("Overshot the path by %.2fm" % overshoot)
+
+        self.start_subtest("Same stick input in Loiter")
+        self.change_mode('LOITER')
+        self.wait_groundspeed(0, 0.2, minimum_duration=2, timeout=60)
+        self.set_rc(1, 1750)
+        t_stick = self.get_sim_time_cached()
+        self.delay_sim_time(1.5)
+        self.set_rc(1, 1500)
+        loiter_vy_1s = self.stick_mix_sample_at(pos, t_stick + 1).vy
+        self.progress("lateral speed 1s after half stick: AUTO %.2fm/s, LOITER %.2fm/s" % (auto_vy_1s, loiter_vy_1s))
+        if auto_vy_1s > 1.4 * loiter_vy_1s + 0.1:
+            failures.append("Stick mixing much sharper than Loiter")
+
+        self.change_mode('LAND')
+        self.wait_disarmed()
+        if failures:
+            raise NotAchievedException(", ".join(failures))
+
+    def RollStickMixMissionEnd(self):
+        '''mission ends while dodging: heading held, vehicle goes back to the path'''
+        self.stick_mix_setup()
+        pos, att = self.stick_mix_record()
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 80, 0, 10),
+        ])
+        self.wait_current_waypoint(3, timeout=60)
+        self.stick_mix_wait_north(55)
+        path_east = self.stick_mix_path_east(pos)
+        self.set_rc(1, 1750)
+        self.wait_statustext("Reached command #3", timeout=60)
+        t_end = self.get_sim_time_cached()
+        self.delay_sim_time(2)
+        self.set_rc(1, 1500)
+        self.delay_sim_time(20)
+        yaw_end = math.degrees(self.stick_mix_sample_at(att, t_end).yaw)
+        yaw_dev = max(abs((math.degrees(m.yaw) - yaw_end + 180) % 360 - 180)
+                      for m in self.stick_mix_window(att, t_end, t_end + 22))
+        off_path = self.assert_receive_message('LOCAL_POSITION_NED').y - path_east
+        self.progress("after mission end: heading moved %.1fdeg, %.1fm from the path" % (yaw_dev, off_path))
+        if yaw_dev > 5:
+            raise NotAchievedException("Heading moved %.1fdeg after the mission end" % yaw_dev)
+        if abs(off_path) > 1:
+            raise NotAchievedException("Stopped %.1fm from the path" % off_path)
+
+        self.change_mode('LAND')
+        self.wait_disarmed()
+
+    def RollStickMixWaypointTurn(self):
+        '''dodging through a turn: the override is reset at the waypoint, the heading turns
+        to the new leg and the override resumes once the vehicle faces it'''
+        self.stick_mix_setup()
+        pos, att = self.stick_mix_record()
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 80, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 80, 300, 10),
+        ])
+        self.wait_current_waypoint(3, timeout=60)
+        self.stick_mix_wait_north(65)
+        # dodge right and keep the stick in through the turn to the east
+        self.set_rc(1, 1750)
+        self.wait_current_waypoint(4, timeout=60)
+        t_turn = self.get_sim_time_cached()
+        self.wait_heading(90, accuracy=10, timeout=10)
+        t_aligned = self.get_sim_time_cached()
+        self.progress("facing the new leg %.1fs after the waypoint, stick held" % (t_aligned - t_turn))
+        self.delay_sim_time(1)
+        for t in numpy.arange(t_turn - 3, t_aligned + 1, 0.5):
+            p = self.stick_mix_sample_at(pos, t)
+            a = self.stick_mix_sample_at(att, t)
+            self.progress("turn trace %+.1fs: heading %5.1f north %6.1f east %6.1f vn %5.1f ve %5.1f" %
+                          (t - t_turn, math.degrees(a.yaw) % 360, p.x, p.y, p.vx, p.vy))
+
+        # facing the new leg, the stick held right dodges south again
+        north_aligned = self.assert_receive_message('LOCAL_POSITION_NED').x
+        self.delay_sim_time(3)
+        moved_south = north_aligned - self.assert_receive_message('LOCAL_POSITION_NED').x
+        self.progress("override resumed: moved %.1fm south in 3s" % moved_south)
+        if moved_south < 1:
+            raise NotAchievedException("Override did not resume after the turn")
+
+        # released: back on the new leg, 80m north of home
+        self.set_rc(1, 1500)
+        t_release = self.get_sim_time_cached()
+        path_north = self.stick_mix_home.x + 80
+        self.stick_mix_wait_on_path(path_north, tolerance=0.5, timeout=40, axis='x')
+        after = self.stick_mix_window(pos, t_release, self.get_sim_time_cached())
+        max_offset, return_speed, overshoot = self.stick_mix_return_stats(after, path_north, axis='x')
+        if return_speed > 1.9:
+            raise NotAchievedException("Returned to the path at %.2fm/s" % return_speed)
+
+        self.change_mode('LAND')
+        self.wait_disarmed()
+
+    def RollStickMixConditionYaw(self):
+        '''CONDITION_YAW works in AUTO with roll stick mixing enabled'''
+        self.stick_mix_setup()
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 10),
+            # runs with the next navigation command, the long leg north
+            self.create_MISSION_ITEM_INT(mavutil.mavlink.MAV_CMD_CONDITION_YAW, p1=90, p2=20, p3=1, p4=0),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 150, 0, 10),
+        ])
+        self.wait_statustext("CondYaw", timeout=60)
+        self.wait_heading(90, accuracy=5, timeout=20)
+        self.change_mode('LAND')
+        self.wait_disarmed()
+
+    def RollStickMixSetCurrent(self):
+        '''changing the current waypoint while dodging: the vehicle still goes back to the path'''
+        self.stick_mix_setup()
+        pos, att = self.stick_mix_record()
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 150, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 400, 0, 10),
+        ])
+        self.wait_current_waypoint(3, timeout=60)
+        self.stick_mix_wait_north(40)
+        path_east = self.stick_mix_path_east(pos)
+        self.set_rc(1, 1750)
+        self.delay_sim_time(4)
+        self.set_rc(1, 1500)
+        t_release = self.get_sim_time_cached()
+        offset_release = self.assert_receive_message('LOCAL_POSITION_NED').y - path_east
+        self.set_current_waypoint(4)
+        self.stick_mix_wait_on_path(path_east, tolerance=0.5, timeout=40)
+        after = self.stick_mix_window(pos, t_release, self.get_sim_time_cached())
+        max_offset, return_speed, overshoot = self.stick_mix_return_stats(after, path_east)
+        if max_offset > offset_release + 3:
+            raise NotAchievedException("Moved %.1fm away from the path after the waypoint change" % max_offset)
+
+        self.change_mode('LAND')
+        self.wait_disarmed()
+
+    def StickMixModeChange(self):
+        '''leaving AUTO with stick mixing offsets for SmartRTL must not make the position target jump'''
+        self.stick_mix_setup()
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 300, 0, 10),
+        ])
+        self.wait_current_waypoint(3, timeout=60)
+        self.stick_mix_wait_north(30)
+        # altitude nudge up, then dodge to the right and switch mode with the stick still in
+        self.set_rc(3, 1800)
+        self.wait_altitude(13, 15, relative=True, timeout=30)
+        self.set_rc(3, 1500)
+        self.set_rc(1, 1750)
+        self.delay_sim_time(3)
+        self.change_mode('SMART_RTL')
+        self.set_rc(1, 1500)
+        self.delay_sim_time(3)
+        self.change_mode('LAND')
+        self.wait_disarmed()
+
+        # position target step across the switch, from the log (10Hz). SmartRTL starts
+        # from the stopping point, so north (forward) and east (dodge) may only step ahead
+        # in the direction of travel, and the altitude target must not step
+        dfreader = self.dfreader_for_current_onboard_log()
+        switched = False
+        before = {}
+        step = {}
+        while len(step) < 3:
+            m = dfreader.recv_match(type=['MODE', 'PSCN', 'PSCE', 'PSCD'])
+            if m is None:
+                raise NotAchievedException("SmartRTL switch not found in the log")
+            if m.get_type() == 'MODE':
+                switched = switched or m.ModeNum == 21
+                continue
+            field = {'PSCN': 'TPN', 'PSCE': 'TPE', 'PSCD': 'TPD'}[m.get_type()]
+            if not switched:
+                before[field] = getattr(m, field)
+            elif field not in step:
+                step[field] = getattr(m, field) - before[field]
+        self.progress("position target step at the switch: N %+.2fm E %+.2fm D %+.2fm" %
+                      (step['TPN'], step['TPE'], step['TPD']))
+        if step['TPN'] < -0.5 or step['TPE'] < -0.5:
+            raise NotAchievedException("Position target stepped back on mode change")
+        if abs(step['TPD']) > 0.5:
+            raise NotAchievedException("Altitude target stepped %.2fm on mode change" % step['TPD'])
+
+    def RTLRollStickMix(self):
+        '''roll stick mixing in RTL: gentle return to the path, heading restored, landing completes'''
+        self.stick_mix_setup()
+        pos, att = self.stick_mix_record()
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 160, 0, 10),
+        ])
+        self.wait_statustext("Reached command #3", timeout=120)
+        self.change_mode('RTL')
+        self.wait_groundspeed(4.5, 5.5, minimum_duration=1, timeout=60)
+        self.delay_sim_time(5)
+        path_east = self.stick_mix_path_east(pos)
+        self.set_rc(1, 1750)
+        self.delay_sim_time(3)
+        self.set_rc(1, 1500)
+        t_release = self.get_sim_time_cached()
+        self.stick_mix_wait_on_path(path_east, timeout=40)
+        after = self.stick_mix_window(pos, t_release, self.get_sim_time_cached())
+        max_offset, return_speed, overshoot = self.stick_mix_return_stats(after, path_east)
+        if return_speed > 1.9:
+            raise NotAchievedException("Returned to the path at %.2fm/s" % return_speed)
+        if overshoot > 0.5:
+            raise NotAchievedException("Overshot the path by %.2fm" % overshoot)
+        self.wait_heading(180, accuracy=10, timeout=10)
+        self.wait_disarmed(timeout=120)
+
+    def AltStickMixThrottleCentre(self):
+        '''altitude stick mixing ignores the throttle until it has been centred in the mode'''
+        self.stick_mix_setup()
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 20),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 20),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 400, 0, 20),
+        ], centre_throttle=False)
+        self.set_rc(3, 1100)
+        self.wait_current_waypoint(3, timeout=90)
+        self.delay_sim_time(8)
+        alt = self.get_altitude(relative=True)
+        self.progress("throttle low since arming: altitude %.1fm" % alt)
+        if alt < 19:
+            raise NotAchievedException("Descended to %.1fm with the throttle never centred" % alt)
+        self.set_rc(3, 1500)
+        self.delay_sim_time(1)
+        self.stick_mix_check_descent(True)
+
+        self.change_mode('LAND')
+        self.wait_disarmed()
+
+    def AltStickMixRangefinder(self):
+        '''altitude stick mixing: no descent on the stick while the downward rangefinder is unhealthy'''
+        self.set_parameters({
+            "RNGFND1_TYPE": 100,
+            "RNGFND1_MIN_CM": 20,
+            "RNGFND1_MAX_CM": 4000,
+        })
+        self.reboot_sitl()
+        self.stick_mix_setup()
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 20),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 20),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 600, 0, 20),
+        ])
+        self.wait_current_waypoint(3, timeout=90)
+        self.delay_sim_time(3)
+
+        self.start_subtest("Healthy rangefinder: throttle down descends")
+        self.stick_mix_check_descent(True)
+
+        self.start_subtest("Rangefinder out of range low: no descent")
+        self.set_parameter("RNGFND1_MIN_CM", 3000)
+        self.delay_sim_time(1)
+        self.stick_mix_check_descent(False)
+        self.set_parameter("RNGFND1_MIN_CM", 20)
+
+        self.start_subtest("Rangefinder out of range high: descent allowed")
+        self.set_parameter("RNGFND1_MAX_CM", 1000)
+        self.delay_sim_time(1)
+        self.stick_mix_check_descent(True)
+
+        self.change_mode('LAND')
+        self.wait_disarmed()
+
+    def AltStickMixClimbSpeedOverride(self):
+        '''altitude stick mixing: a mission climb faster than WPNAV_SPEED_UP must not move the altitude offset'''
+        self.stick_mix_setup()
+        self.set_parameter("WPNAV_SPEED_UP", 250)
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 10),
+            self.create_MISSION_ITEM_INT(mavutil.mavlink.MAV_CMD_DO_CHANGE_SPEED, p1=2, p2=4),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 15, 0, 40),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 200, 0, 40),
+        ])
+        self.wait_current_waypoint(5, timeout=120)
+        self.delay_sim_time(10)
+        alt = self.get_altitude(relative=True)
+        self.progress("throttle centred, mission at 40m: flying at %.1fm" % alt)
+        if abs(alt - 40) > 1:
+            raise NotAchievedException("Flying at %.1fm instead of 40m" % alt)
+        self.change_mode('LAND')
+        self.wait_disarmed()
+
+    def AltStickMixBackToMissionAlt(self):
+        '''altitude stick mixing: after climbing over an obstacle the pilot can go back down to a low mission altitude'''
+        self.set_parameters({
+            "RNGFND1_TYPE": 100,
+            "RNGFND1_MIN_CM": 20,
+            "RNGFND1_MAX_CM": 4000,
+        })
+        self.reboot_sitl()
+        self.stick_mix_setup()
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 3),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 3),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 400, 0, 3),
+        ])
+        self.wait_current_waypoint(3, timeout=90)
+        self.delay_sim_time(3)
+        self.set_rc(3, 1800)
+        self.wait_altitude(5.8, 8, relative=True, timeout=30)
+        self.set_rc(3, 1500)
+        self.delay_sim_time(2)
+        self.set_rc(3, 1200)
+        self.delay_sim_time(10)
+        self.set_rc(3, 1500)
+        self.delay_sim_time(2)
+        alt = self.get_altitude(relative=True)
+        self.progress("after climbing and descending again: flying at %.1fm, mission at 3m" % alt)
+        if abs(alt - 3) > 0.4:
+            raise NotAchievedException("Could not go back to the mission altitude, flying at %.1fm" % alt)
+        self.change_mode('LAND')
+        self.wait_disarmed()
+
+    def AutoCircleClimbCarriesOver(self):
+        '''spiral climb in AUTO (loiter turns with climb rate): the climb carries over to the next waypoints'''
+        self.stick_mix_setup()
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 10),
+            # 1 turn, 10m radius, climbing at 10dm/s (param 2)
+            self.create_MISSION_ITEM_INT(
+                mavutil.mavlink.MAV_CMD_NAV_LOITER_TURNS,
+                p1=1, p2=10, p3=10,
+                x=int(self.home_relative_loc_ne(30, 0).lat * 1e7),
+                y=int(self.home_relative_loc_ne(30, 0).lng * 1e7),
+                z=10,
+                frame=mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 80, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 200, 0, 10),
+        ])
+        self.wait_current_waypoint(4, timeout=200)
+        alt_after_circle = self.get_altitude(relative=True)
+        self.wait_current_waypoint(5, timeout=120)
+        self.delay_sim_time(5)
+        alt = self.get_altitude(relative=True)
+        self.progress("spiral climbed to %.1fm, next waypoints at 10m: flying at %.1fm" % (alt_after_circle, alt))
+        if alt_after_circle < 20:
+            raise NotAchievedException("Spiral only climbed to %.1fm" % alt_after_circle)
+        if abs(alt - alt_after_circle) > 1.5:
+            raise NotAchievedException("Climb did not carry over: flying at %.1fm after a spiral to %.1fm" %
+                                       (alt, alt_after_circle))
+        self.change_mode('LAND')
+        self.wait_disarmed()
+
+    def AutoCircleClimbInterrupted(self):
+        '''a spiral climb cut short must not make the next circle climb'''
+        self.stick_mix_setup()
+        centre = self.home_relative_loc_ne(30, 0)
+        self.stick_mix_start_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 10, 0, 10),
+            # 5 turns, 10m radius, climbing at 10dm/s (param 2)
+            self.create_MISSION_ITEM_INT(
+                mavutil.mavlink.MAV_CMD_NAV_LOITER_TURNS,
+                p1=5, p2=10, p3=10,
+                x=int(centre.lat * 1e7), y=int(centre.lng * 1e7), z=10,
+                frame=mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT),
+            # same circle, no climb
+            self.create_MISSION_ITEM_INT(
+                mavutil.mavlink.MAV_CMD_NAV_LOITER_TURNS,
+                p1=2, p3=10,
+                x=int(centre.lat * 1e7), y=int(centre.lng * 1e7), z=10,
+                frame=mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 80, 0, 10),
+        ])
+        self.wait_current_waypoint(3, timeout=120)
+        self.delay_sim_time(15)
+        self.set_current_waypoint(4)
+        self.delay_sim_time(5)
+        alt_start = self.get_altitude(relative=True)
+        self.delay_sim_time(10)
+        climbed = self.get_altitude(relative=True) - alt_start
+        self.progress("circle without climb after a cut short spiral: climbed %.1fm in 10s" % climbed)
+        if abs(climbed) > 1:
+            raise NotAchievedException("Circle without climb rate climbed %.1fm" % climbed)
+        self.change_mode('LAND')
+        self.wait_disarmed()
+
     def MissionIndexValidity(self):
         '''Confirm that attempting to select an invalid mission item is rejected.'''
 
@@ -10101,14 +10644,28 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.wait_servo_channel_value(spinner_ch, spinner_ch_set)
         self.wait_servo_channel_value(pump_ch, pump_ch_test)
 
-        self.progress("Testing SPINNER DELAY")
-        self.set_parameters({"SPRAY_SPIN_DEL": 10})
+        self.progress("Testing spinner spin down")
+        # the spinner is held at SPIN_LOW for SPIN_DEL seconds after the
+        # pump stops; SPIN_DEL does nothing on its own while SPIN_LOW is 0
+        spin_del = 10
+        spinner_ch_low = 1150
+        self.set_parameters({
+            "SPRAY_SPIN_DEL": spin_del,
+            "SPRAY_SPIN_LOW": spinner_ch_low,
+        })
         self.set_rc(rc_ch, 1000)
         tstart = self.get_sim_time()
-        self.wait_servo_channel_value(spinner_ch, spinner_ch_min, 15)
-        self.set_parameters({"SPRAY_SPIN_DEL": 0})
-        if self.get_sim_time_cached() - tstart < 5:
-            raise NotAchievedException("Spinner delay is not working")
+        self.wait_servo_channel_value(pump_ch, pump_ch_min)
+        self.wait_servo_channel_value(spinner_ch, spinner_ch_low)
+        self.wait_servo_channel_value(spinner_ch, spinner_ch_min, timeout=spin_del + 5)
+        held = self.get_sim_time_cached() - tstart
+        self.set_parameters({
+            "SPRAY_SPIN_DEL": 0,
+            "SPRAY_SPIN_LOW": 0,
+        })
+        if held < spin_del - 1 or held > spin_del + 2:
+            raise NotAchievedException(
+                "Spinner held at SPIN_LOW for %.1fs, expected ~%us" % (held, spin_del))
 
         self.takeoff(30, mode='LOITER')
 
@@ -10902,6 +11459,19 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         '''return list of all tests'''
         ret = ([
             self.CompassReordering,
+            self.RollStickMixResponse,
+            self.RollStickMixMissionEnd,
+            self.RollStickMixWaypointTurn,
+            self.RollStickMixConditionYaw,
+            self.RollStickMixSetCurrent,
+            self.StickMixModeChange,
+            self.RTLRollStickMix,
+            self.AltStickMixThrottleCentre,
+            self.AltStickMixRangefinder,
+            self.AltStickMixClimbSpeedOverride,
+            self.AltStickMixBackToMissionAlt,
+            self.AutoCircleClimbCarriesOver,
+            self.AutoCircleClimbInterrupted,
             self.CRSF,
             self.MotorTest,
             self.AltEstimation,

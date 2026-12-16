@@ -130,6 +130,8 @@ known_units = {
              'kg/m/m'  : 'kilograms per square meter', # metre is the SI unit name, meter is the american spelling of it
              'kg/m/m/m': 'kilograms per cubic meter',
              'litres'  : 'litres',
+             'l/min'   : 'litres per minute',
+             'l/km'    : 'litres per kilometer',
              'Ohm'     : 'Ohm',
              }
 

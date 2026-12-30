@@ -13,5 +13,5 @@ gnureadline
 wxPython     # optional: MAVProxy map/console
 billiard     # optional
 # modules/DroneCAN/pydronecan imports pkg_resources, which uv venvs don't include;
-# without it the DroneCAN generator's spawn workers crash-loop at 100% CPU on macOS
 setuptools<81
+matplotlib<3.11  # 3.11 removed Axes.plot_date, which MAVProxy graphs (MAVExplorer) still use
